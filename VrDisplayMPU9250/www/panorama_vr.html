@@ -1,0 +1,741 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>VR Headset — FPV Look (MPU6050 + Mouse + Arrows)</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        html, body { width: 100%; height: 100%; overflow: hidden; background: #000; user-select: none; }
+
+        .viewer-container {
+            position: fixed;
+            top: 0; left: 0;
+            width: 100vw; height: 100vh;
+            display: flex;
+            flex-direction: row;
+            background: #000;
+        }
+
+        .viewer-half {
+            flex: 1;
+            position: relative;
+            overflow: hidden;
+            background: #000;
+        }
+
+        .viewer-half canvas {
+            width: 100%;
+            height: 100%;
+            display: block;
+            cursor: crosshair;
+        }
+
+        .center-strip {
+            width: 50px;
+            height: 100%;
+            background: #000;
+            flex-shrink: 0;
+        }
+
+        #hud {
+            position: fixed;
+            top: 8px; left: 8px;
+            font: 11px/1.4 ui-monospace, Menlo, Consolas, monospace;
+            color: #9fe8b0;
+            background: rgba(0, 0, 0, .75);
+            padding: 6px 10px;
+            border-radius: 3px;
+            z-index: 100;
+            pointer-events: none;
+            white-space: pre;
+            display: none;
+        }
+
+        #hud.visible { display: block; }
+        #hud .err  { color: #ff6b6b; }
+        #hud .warn { color: #ffb84d; }
+
+        #loading {
+            position: fixed;
+            top: 0; left: 0;
+            width: 100%; height: 100%;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            background: rgba(0, 0, 0, .9);
+            z-index: 200;
+            color: #ccc;
+        }
+
+        .spinner {
+            width: 50px; height: 50px;
+            border: 5px solid rgba(255, 255, 255, .3);
+            border-radius: 50%;
+            border-top-color: #fdbb2d;
+            animation: spin 1s ease-in-out infinite;
+            margin-bottom: 15px;
+        }
+
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+    </style>
+</head>
+<body>
+<div id="loading">
+    <div class="spinner"></div>
+    <p>Загрузка VR среды...</p>
+</div>
+
+<div class="viewer-container">
+    <div class="viewer-half">
+        <canvas id="renderCanvasLeft"></canvas>
+    </div>
+    <div class="center-strip"></div>
+    <div class="viewer-half">
+        <canvas id="renderCanvasRight"></canvas>
+    </div>
+</div>
+
+<div id="hud"></div>
+
+<script src="https://cdn.babylonjs.com/babylon.js"></script>
+<script>
+    "use strict";
+
+    // ================================================================
+    // URL PARAMS
+    //   ?strip=0&ipd=0.296&fov=1.5&conv=-13.5&debug=1&units=deg
+    //   &sens=1.0            — множитель чувствительности мыши
+    //   &invMouseX=1         — инвертировать горизонталь мыши
+    //   &invMouseY=1         — инвертировать вертикаль мыши
+    // ================================================================
+    const urlParams = new URLSearchParams(window.location.search);
+    const stripEl   = document.querySelector(".center-strip");
+    const hud       = document.getElementById("hud");
+
+    let stripWidth = Math.max(0, parseFloat(urlParams.get("strip") ?? "0"));
+
+    let ipdCurrent = (() => {
+        const v = parseFloat(urlParams.get("ipd") ?? "0.296");
+        return isFinite(v) && v >= 0 && v <= 1.0 ? v : 0.296;
+    })();
+    const ipdDefault = ipdCurrent;
+
+    let fovCurrent = (() => {
+        const v = parseFloat(urlParams.get("fov") ?? "1.50");
+        return isFinite(v) && v > 0.3 && v < 2.6 ? v : 1.50;
+    })();
+
+    let convergeDeg = (() => {
+        const v = parseFloat(urlParams.get("conv") ?? "-13.5");
+        return isFinite(v) && v >= -30 && v <= 30 ? v : -13.5;
+    })();
+
+    let monoMode  = urlParams.get("mono") === "1";
+    let swapEyes  = urlParams.get("swap") === "1";
+    let debugMode = (urlParams.get("debug") ?? "1") === "1";
+
+    let mouseSensMultiplier = (() => {
+        const v = parseFloat(urlParams.get("sens") ?? "1.0");
+        return isFinite(v) && v > 0 && v < 20 ? v : 1.0;
+    })();
+
+    const INV_MOUSE_X = urlParams.get("invMouseX") === "1" ? -1 : 1;
+    const INV_MOUSE_Y = urlParams.get("invMouseY") === "1" ? -1 : 1;
+
+    const unitsParam = (urlParams.get("units") || "deg").toLowerCase();
+    const INPUT_DEG  = (unitsParam !== "rad");
+    const DEG2RAD    = Math.PI / 180;
+    const TO_RAD     = INPUT_DEG ? DEG2RAD : 1.0;
+
+    // ================================================================
+    // CONFIG
+    // ================================================================
+    const WS_URL          = "ws://localhost:8765";
+    const WS_RECONNECT_MS = 1000;
+    const PANORAMA_FILE   = "PIC_20250412_131142.jpg";
+
+    const CAMERA_MIN_Z    = 0.02;
+    const CAMERA_MAX_Z    = 300;
+
+    const IPD_STEP        = 0.00125;
+    const IPD_MIN         = 0.0;
+    const IPD_MAX         = 1.0;
+    const STRIP_STEP      = 2.5;
+    const FOV_STEP        = 0.0125;
+    const CONV_DEG_STEP   = 0.125;
+
+    const MOUSE_SENS_BASE = 0.0025;                    // рад/пиксель при sens=1.0
+    const KEY_TURN_SPEED  = 2.5;                       // рад/с для стрелок
+    const PITCH_LIMIT     = 85 * Math.PI / 180;        // ±85°
+    const YAW_ACCUM_LIMIT = Math.PI * 2;               // накопление yaw ±2π
+
+    const DEBUG_GREEN     = new BABYLON.Color3(0.0, 1.0, 0.0);
+
+    // ================================================================
+    // STATE
+    // ================================================================
+    let ws = null;
+    let isConnected = false;
+
+    const sensorData = { pitch: 0, roll: 0, yaw: 0, lastUpdate: 0 };
+
+    const relativeOrientation = {
+        initialYaw: 0,
+        relativeYaw: 0,
+        pitch: 0,
+        roll: 0,
+        isInitialized: false
+    };
+
+    // --- Mouse / keyboard look accumulation (radians) ---
+    let mouseYawAccum   = 0;
+    let mousePitchAccum = 0;
+
+    let pointerLocked = false;
+    let dragging      = false;
+    let lastMouseX    = 0;
+    let lastMouseY    = 0;
+
+    // keyboard state (стрелки для FPV-поворота)
+    const keys = Object.create(null);
+
+    let engineLeft = null, engineRight = null;
+    let scnL = null, scnR = null;
+    let projL = null, projR = null;
+
+    // ================================================================
+    // ANGLE UTILS
+    // ================================================================
+    function angleDiff(a, b) {
+        let d = a - b;
+        while (d >  Math.PI) d -= 2 * Math.PI;
+        while (d < -Math.PI) d += 2 * Math.PI;
+        return d;
+    }
+    function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+    // ================================================================
+    // ORIENTATION (sensor)
+    // ================================================================
+    function updateRelativeOrientation(rawPitchRad, rawRollRad, rawYawRad) {
+        if (!relativeOrientation.isInitialized) {
+            relativeOrientation.initialYaw = rawYawRad;
+            relativeOrientation.relativeYaw = 0;
+            relativeOrientation.pitch = rawPitchRad;
+            relativeOrientation.roll = rawRollRad;
+            relativeOrientation.isInitialized = true;
+            console.log("[sensor] init initialYaw (rad) =", rawYawRad.toFixed(4));
+        } else {
+            relativeOrientation.relativeYaw = angleDiff(rawYawRad, relativeOrientation.initialYaw);
+            relativeOrientation.pitch = rawPitchRad;
+            relativeOrientation.roll = rawRollRad;
+        }
+    }
+
+    function resetYaw() {
+        if (sensorData.lastUpdate > 0 && relativeOrientation.isInitialized) {
+            relativeOrientation.initialYaw = sensorData.yaw;
+            relativeOrientation.relativeYaw = 0;
+        }
+        // Сбрасываем и мышиное/клавиатурное накопление
+        mouseYawAccum = 0;
+        mousePitchAccum = 0;
+        console.log("[reset] yaw + mouse accum = 0");
+        updateHud();
+    }
+
+    // ================================================================
+    // HUD
+    // ================================================================
+    function updateHud() {
+        const now = Date.now();
+        const ageMs = sensorData.lastUpdate > 0 ? (now - sensorData.lastUpdate) : -1;
+
+        let sensorStatus;
+        if (!relativeOrientation.isInitialized) {
+            sensorStatus = "no data";
+        } else if (ageMs >= 0 && ageMs < 500) {
+            sensorStatus = "connected";
+        } else if (ageMs >= 0) {
+            sensorStatus = "stale " + ageMs + "ms";
+        } else {
+            sensorStatus = "no data";
+        }
+
+        const mouseState = pointerLocked ? "LOCKED" : (dragging ? "DRAG" : "idle");
+
+        const sensorPitchDeg = (relativeOrientation.isInitialized ? relativeOrientation.pitch : 0) / DEG2RAD;
+        const sensorYawDeg   = (relativeOrientation.isInitialized ? relativeOrientation.relativeYaw : 0) / DEG2RAD;
+        const mouseYawDeg    = mouseYawAccum / DEG2RAD;
+        const mousePitchDeg  = mousePitchAccum / DEG2RAD;
+        const totalYawDeg    = sensorYawDeg + mouseYawDeg;
+        const totalPitchDeg  = clamp(sensorPitchDeg + mousePitchDeg, -85, 85);
+
+        hud.innerHTML =
+            '<span class="' + (isConnected && relativeOrientation.isInitialized ? '' : 'err') + '">WS: ' + (isConnected ? 'connected' : 'disconnected') + '</span>' +
+            '   sensor: ' + sensorStatus + '\n' +
+            'mouse: ' + mouseState + '   sens: ' + mouseSensMultiplier.toFixed(2) + 'x\n' +
+            'total  pitch: ' + totalPitchDeg.toFixed(1) + '°   yaw: ' + totalYawDeg.toFixed(1) + '°\n' +
+            '  sensor: pitch ' + sensorPitchDeg.toFixed(1) + '°   yaw ' + sensorYawDeg.toFixed(1) + '°\n' +
+            '  mouse:  pitch ' + mousePitchDeg.toFixed(1) + '°   yaw ' + mouseYawDeg.toFixed(1) + '°\n' +
+            'conv=' + convergeDeg.toFixed(3) + '°  ipd=' + ipdCurrent.toFixed(4) +
+            '  strip=' + stripWidth.toFixed(1) + '  fov=' + fovCurrent.toFixed(3) +
+            '  debug=' + (debugMode ? 'ON' : 'OFF') + '\n' +
+            '<span class="warn">Click = FPV mouse look (Esc release) | Arrows = look | H HUD | R reset</span>\n' +
+            '<span class="warn">- = conv | Z X strip | [ ] ipd | , . fov | B debug | O swap | M mono | C recalib | P reconnect</span>';
+    }
+
+    // ================================================================
+    // WEBSOCKET
+    // ================================================================
+    function sendCommand(cmd) {
+        if (!isConnected || !ws) return;
+        try {
+            ws.send(JSON.stringify({ type: cmd }));
+            console.log("[ws] ->", cmd);
+        } catch (e) {
+            console.error("[ws] send error", e);
+        }
+    }
+
+    function reconnect() {
+        if (ws) {
+            try { ws.close(); } catch (e) {}
+        }
+    }
+
+    function connect() {
+        try {
+            ws = new WebSocket(WS_URL);
+        } catch (e) {
+            setTimeout(connect, WS_RECONNECT_MS);
+            return;
+        }
+
+        ws.onopen = () => {
+            isConnected = true;
+            console.log("[ws] connected to", WS_URL);
+            updateHud();
+        };
+
+        ws.onclose = () => {
+            isConnected = false;
+            relativeOrientation.isInitialized = false;
+            console.log("[ws] closed, reconnecting...");
+            updateHud();
+            setTimeout(connect, WS_RECONNECT_MS);
+        };
+
+        ws.onerror = () => {
+            console.warn("[ws] error");
+        };
+
+        ws.onmessage = (evt) => {
+            try {
+                const data = JSON.parse(evt.data);
+                if (typeof data.pitch === "number" &&
+                    typeof data.roll  === "number" &&
+                    typeof data.yaw   === "number") {
+                    const rawPitch = data.pitch * TO_RAD;
+                    const rawRoll  = data.roll  * TO_RAD;
+                    const rawYaw   = data.yaw   * TO_RAD;
+
+                    sensorData.pitch = rawPitch;
+                    sensorData.roll  = rawRoll;
+                    sensorData.yaw   = rawYaw;
+                    sensorData.lastUpdate = Date.now();
+
+                    updateRelativeOrientation(rawPitch, rawRoll, rawYaw);
+                }
+            } catch (e) {
+                console.error("[ws] parse error", e);
+            }
+        };
+    }
+
+    // ================================================================
+    // MOUSE LOOK (FPV style, pointer lock + drag fallback)
+    // ================================================================
+    function applyMouseDelta(dx, dy) {
+        if (dx === 0 && dy === 0) return;
+        const s = MOUSE_SENS_BASE * mouseSensMultiplier;
+        // FPV-интуиция:
+        //   мышь вправо (+dx) -> поворот вправо -> totalYaw должен вырасти ->
+        //   у нас rotation.y = -totalYaw, значит totalYaw должен УМЕНЬШИТЬСЯ
+        //   => mouseYawAccum -= dx * s
+        //   мышь вверх  (dy < 0) -> взгляд вверх -> rotation.x должно стать < 0 ->
+        //   -totalPitch < 0 => totalPitch > 0 => mousePitchAccum -= dy * s (dy<0 -> +=)
+        mouseYawAccum   -= dx * s * INV_MOUSE_X;
+        mousePitchAccum -= dy * s * INV_MOUSE_Y;
+
+        mouseYawAccum   = clamp(mouseYawAccum,   -YAW_ACCUM_LIMIT, YAW_ACCUM_LIMIT);
+        mousePitchAccum = clamp(mousePitchAccum, -Math.PI, Math.PI);
+    }
+
+    function onMouseDown(e) {
+        if (e.button !== 0) return;
+        const t = e.target;
+        if (t && t.tagName === "CANVAS") {
+            // Пытаемся захватить pointer lock на конкретном canvas
+            if (!pointerLocked && t.requestPointerLock) {
+                try { t.requestPointerLock(); } catch (_) {}
+            }
+            // Параллельно всегда запускаем drag (если pointer lock не сработает)
+            dragging = true;
+            lastMouseX = e.clientX;
+            lastMouseY = e.clientY;
+        }
+    }
+
+    function onMouseMove(e) {
+        if (pointerLocked) {
+            const dx = e.movementX || 0;
+            const dy = e.movementY || 0;
+            applyMouseDelta(dx, dy);
+        } else if (dragging) {
+            const dx = e.clientX - lastMouseX;
+            const dy = e.clientY - lastMouseY;
+            lastMouseX = e.clientX;
+            lastMouseY = e.clientY;
+            applyMouseDelta(dx, dy);
+        }
+    }
+
+    function onMouseUp(e) {
+        if (e.button === 0) dragging = false;
+    }
+
+    function onPointerLockChange() {
+        pointerLocked = !!document.pointerLockElement;
+        if (pointerLocked) dragging = false;
+        updateHud();
+    }
+
+    function onPointerLockError() {
+        console.warn("[mouse] pointer lock error — drag fallback");
+    }
+
+    // ================================================================
+    // KEYBOARD (стрелки для FPV-взгляда)
+    // ================================================================
+    const TRACKED_ARROWS = new Set(["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"]);
+
+    window.addEventListener("keydown", (e) => {
+        const code = e.code;
+
+        if (TRACKED_ARROWS.has(code)) {
+            keys[code] = true;
+            e.preventDefault();
+            return;
+        }
+
+        // --- Тюнинг камер (repeat разрешён) ---
+        if (code === "Minus") {
+            convergeDeg = Math.max(-30, convergeDeg - CONV_DEG_STEP);
+            rebuildProjections(); e.preventDefault(); return;
+        }
+        if (code === "Equal") {
+            convergeDeg = Math.min(30, convergeDeg + CONV_DEG_STEP);
+            rebuildProjections(); e.preventDefault(); return;
+        }
+        if (code === "KeyZ") {
+            stripWidth = Math.max(0, stripWidth - STRIP_STEP);
+            applyViewports(); e.preventDefault(); return;
+        }
+        if (code === "KeyX") {
+            stripWidth = Math.min(1000, stripWidth + STRIP_STEP);
+            applyViewports(); e.preventDefault(); return;
+        }
+        if (code === "BracketLeft") {
+            ipdCurrent = Math.max(IPD_MIN, ipdCurrent - IPD_STEP);
+            updateCameras(); e.preventDefault(); return;
+        }
+        if (code === "BracketRight") {
+            ipdCurrent = Math.min(IPD_MAX, ipdCurrent + IPD_STEP);
+            updateCameras(); e.preventDefault(); return;
+        }
+        if (code === "KeyI") {
+            ipdCurrent = ipdDefault;
+            updateCameras(); e.preventDefault(); return;
+        }
+        if (code === "Comma") {
+            fovCurrent = Math.max(0.3, fovCurrent - FOV_STEP);
+            applyFov(); e.preventDefault(); return;
+        }
+        if (code === "Period") {
+            fovCurrent = Math.min(2.6, fovCurrent + FOV_STEP);
+            applyFov(); e.preventDefault(); return;
+        }
+
+        if (e.repeat) return;
+
+        switch (code) {
+            case "KeyR": resetYaw(); e.preventDefault(); break;
+            case "KeyC": sendCommand("recalibrate"); e.preventDefault(); break;
+            case "KeyP": reconnect(); e.preventDefault(); break;
+            case "KeyH": hud.classList.toggle("visible"); e.preventDefault(); break;
+            case "KeyB": debugMode = !debugMode; applyDebugMode(); e.preventDefault(); break;
+            case "KeyO": swapEyes = !swapEyes; rebuildProjections(); updateCameras(); e.preventDefault(); break;
+            case "KeyM": monoMode = !monoMode; rebuildProjections(); updateCameras(); e.preventDefault(); break;
+        }
+    });
+
+    window.addEventListener("keyup", (e) => {
+        if (TRACKED_ARROWS.has(e.code)) {
+            keys[e.code] = false;
+            e.preventDefault();
+        }
+    });
+
+    // ================================================================
+    // PROJECTION / VIEWPORTS / FOV / DEBUG
+    // ================================================================
+    function makeProjection(engine, sign) {
+        const rw = engine.getRenderWidth();
+        const rh = engine.getRenderHeight();
+        const aspect = (rw > 0 && rh > 0) ? rw / rh : 1;
+
+        const theta = (monoMode ? 0 : convergeDeg) * DEG2RAD;
+        const tanTheta = Math.tan(theta);
+
+        const m = BABYLON.Matrix.PerspectiveFovLH(
+            fovCurrent, aspect, CAMERA_MIN_Z, CAMERA_MAX_Z);
+
+        if (tanTheta !== 0) m.m[8] = sign * tanTheta * m.m[0];
+        return m;
+    }
+
+    function rebuildProjections() {
+        if (!engineLeft || !engineRight) return;
+        projL = makeProjection(engineLeft,  swapEyes ? +1 : -1);
+        projR = makeProjection(engineRight, swapEyes ? -1 : +1);
+    }
+
+    function applyViewports() {
+        if (!stripEl) return;
+
+        if (stripWidth <= 0) {
+            stripEl.style.display = "none";
+        } else {
+            stripEl.style.display = "block";
+            stripEl.style.width = stripWidth + "px";
+        }
+
+        requestAnimationFrame(() => {
+            if (engineLeft) engineLeft.resize();
+            if (engineRight) engineRight.resize();
+            rebuildProjections();
+        });
+    }
+
+    function applyFov() {
+        fovCurrent = clamp(fovCurrent, 0.3, 2.6);
+        if (scnL) scnL.camera.fov = fovCurrent;
+        if (scnR) scnR.camera.fov = fovCurrent;
+        rebuildProjections();
+    }
+
+    function applyDebugMode() {
+        if (!scnL || !scnR) return;
+
+        [scnL, scnR].forEach(s => {
+            if (debugMode) {
+                s.scene.clearColor = new BABYLON.Color4(0, 0, 0, 1);
+                s.sphere.setEnabled(false);
+                s.debugSphere.setEnabled(true);
+                s.debugGrid.setEnabled(true);
+            } else {
+                s.scene.clearColor = s.origClear.clone();
+                s.sphere.setEnabled(true);
+                s.debugSphere.setEnabled(false);
+                s.debugGrid.setEnabled(false);
+            }
+        });
+    }
+
+    // ================================================================
+    // UPDATE (вызывается из render loop)
+    // ================================================================
+    function updateKeyboardLook(dt) {
+        let changed = false;
+        if (keys["ArrowLeft"])  { mouseYawAccum   += KEY_TURN_SPEED * dt; changed = true; }
+        if (keys["ArrowRight"]) { mouseYawAccum   -= KEY_TURN_SPEED * dt; changed = true; }
+        if (keys["ArrowUp"])    { mousePitchAccum += KEY_TURN_SPEED * dt; changed = true; }
+        if (keys["ArrowDown"])  { mousePitchAccum -= KEY_TURN_SPEED * dt; changed = true; }
+        if (changed) {
+            mouseYawAccum   = clamp(mouseYawAccum,   -YAW_ACCUM_LIMIT, YAW_ACCUM_LIMIT);
+            mousePitchAccum = clamp(mousePitchAccum, -Math.PI, Math.PI);
+        }
+    }
+
+    function updateCameras(dt) {
+        if (!scnL || !scnR) return;
+
+        // Клавиатурное управление взглядом
+        updateKeyboardLook(dt || 0);
+
+        // Сенсор — только если он инициализирован (есть данные).
+        // Если датчик отключен — работает только мышь/стрелки.
+        const sensorYaw   = relativeOrientation.isInitialized ? relativeOrientation.relativeYaw : 0;
+        const sensorPitch = relativeOrientation.isInitialized ? relativeOrientation.pitch       : 0;
+
+        const totalYaw   = sensorYaw   + mouseYawAccum;
+        const totalPitch = clamp(sensorPitch + mousePitchAccum, -PITCH_LIMIT, PITCH_LIMIT);
+
+        const q = BABYLON.Quaternion.RotationYawPitchRoll(
+            -totalYaw, -totalPitch, 0);
+
+        const eyeIpd = monoMode ? 0 : ipdCurrent;
+        const offL = (swapEyes ? +1 : -1) * eyeIpd / 2;
+        const offR = (swapEyes ? -1 : +1) * eyeIpd / 2;
+
+        scnL.camera.rotationQuaternion = q.clone();
+        scnL.camera.position.x = offL;
+
+        scnR.camera.rotationQuaternion = q.clone();
+        scnR.camera.position.x = offR;
+    }
+
+    // ================================================================
+    // SCENE
+    // ================================================================
+    function createScene(engine, isLeftCanvas) {
+        const scene = new BABYLON.Scene(engine);
+        const origClear = scene.clearColor.clone();
+
+        const camera = new BABYLON.FreeCamera(
+            isLeftCanvas ? "camL" : "camR",
+            new BABYLON.Vector3(0, 0, 0), scene);
+        camera.inputs.clear();
+        camera.rotationQuaternion = BABYLON.Quaternion.Identity();
+        camera.fov = fovCurrent;
+        camera.minZ = CAMERA_MIN_Z;
+        camera.maxZ = CAMERA_MAX_Z;
+
+        const light = new BABYLON.HemisphericLight(
+            "light", new BABYLON.Vector3(0, 1, 0), scene);
+        light.intensity = 1.0;
+
+        const sphere = BABYLON.MeshBuilder.CreateSphere(
+            "sphere", { diameter: 100, segments: 64 }, scene);
+        sphere.flipFaces(true);
+
+        const material = new BABYLON.StandardMaterial("mat", scene);
+        material.diffuseTexture = new BABYLON.Texture(PANORAMA_FILE, scene);
+        material.diffuseTexture.uScale = 1;
+        material.diffuseTexture.vScale = -1;
+        material.backFaceCulling = false;
+        material.specularColor = new BABYLON.Color3(0, 0, 0);
+        material.emissiveColor = new BABYLON.Color3(1, 1, 1);
+        sphere.material = material;
+
+        const debugSphere = BABYLON.MeshBuilder.CreateSphere(
+            "debugSphere", { diameter: 100, segments: 24 }, scene);
+        debugSphere.flipFaces(true);
+
+        const debugSphereMat = new BABYLON.StandardMaterial("debugSphereMat", scene);
+        debugSphereMat.wireframe = true;
+        debugSphereMat.emissiveColor = DEBUG_GREEN.clone();
+        debugSphereMat.diffuseColor = BABYLON.Color3.Black();
+        debugSphereMat.specularColor = BABYLON.Color3.Black();
+        debugSphereMat.disableLighting = true;
+        debugSphereMat.backFaceCulling = true;
+        debugSphere.material = debugSphereMat;
+        debugSphere.setEnabled(false);
+
+        const debugGrid = BABYLON.MeshBuilder.CreateGround(
+            "debugGrid",
+            { width: 200, height: 200, subdivisions: 200 }, scene);
+        debugGrid.position.y = -1.6;
+
+        const gridMat = new BABYLON.StandardMaterial("gridMat", scene);
+        gridMat.wireframe = true;
+        gridMat.emissiveColor = DEBUG_GREEN.clone();
+        gridMat.diffuseColor = BABYLON.Color3.Black();
+        gridMat.specularColor = BABYLON.Color3.Black();
+        gridMat.disableLighting = true;
+        debugGrid.material = gridMat;
+        debugGrid.setEnabled(false);
+
+        return { scene, camera, sphere, debugSphere, debugGrid, origClear };
+    }
+
+    // ================================================================
+    // INIT
+    // ================================================================
+    window.addEventListener("DOMContentLoaded", () => {
+        const canvasLeft  = document.getElementById("renderCanvasLeft");
+        const canvasRight = document.getElementById("renderCanvasRight");
+        const loading     = document.getElementById("loading");
+
+        engineLeft  = new BABYLON.Engine(canvasLeft,  true);
+        engineRight = new BABYLON.Engine(canvasRight, true);
+
+        scnL = createScene(engineLeft,  true);
+        scnR = createScene(engineRight, false);
+
+        scnL.camera.getProjectionMatrix = function() {
+            return projL || BABYLON.Matrix.Identity();
+        };
+        scnR.camera.getProjectionMatrix = function() {
+            return projR || BABYLON.Matrix.Identity();
+        };
+
+        applyViewports();
+        applyFov();
+        applyDebugMode();
+        rebuildProjections();
+        setTimeout(rebuildProjections, 100);
+
+        let loadedCount = 0;
+        function checkLoaded() {
+            loadedCount++;
+            if (loadedCount >= 2) loading.style.display = "none";
+        }
+        scnL.scene.executeWhenReady(checkLoaded);
+        scnR.scene.executeWhenReady(checkLoaded);
+        setTimeout(() => { loading.style.display = "none"; }, 3000);
+
+        window.addEventListener("resize", () => {
+            engineLeft.resize();
+            engineRight.resize();
+            rebuildProjections();
+        });
+
+        // --- Mouse look (pointer lock + drag fallback) ---
+        document.addEventListener("mousedown", onMouseDown);
+        document.addEventListener("mousemove", onMouseMove);
+        document.addEventListener("mouseup", onMouseUp);
+        document.addEventListener("pointerlockchange", onPointerLockChange);
+        document.addEventListener("pointerlockerror", onPointerLockError);
+
+        // --- Render loops ---
+        engineLeft.runRenderLoop(() => {
+            const dt = Math.min(0.05, engineLeft.getDeltaTime() / 1000);
+            updateCameras(dt);
+            scnL.scene.render();
+        });
+
+        engineRight.runRenderLoop(() => {
+            const dt = Math.min(0.05, engineRight.getDeltaTime() / 1000);
+            updateCameras(dt);
+            scnR.scene.render();
+        });
+
+        console.log("Scenes ready. Click any canvas = FPV mouse look (Esc release). Arrows also work.");
+        console.log("H HUD | R reset | C recalib | P reconnect");
+        console.log("Tuning: - = conv | Z X strip | [ ] ipd | , . fov | B debug | O swap | M mono");
+    });
+
+    // ================================================================
+    // START
+    // ================================================================
+    connect();
+    setInterval(updateHud, 250);
+</script>
+</body>
+</html>
