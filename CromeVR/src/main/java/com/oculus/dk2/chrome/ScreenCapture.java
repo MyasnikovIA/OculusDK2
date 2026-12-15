@@ -1,175 +1,175 @@
 package com.oculus.dk2.chrome;
 
-import java.awt.Dimension;
-import java.awt.Graphics2D;
-import java.awt.Rectangle;
-import java.awt.RenderingHints;
-import java.awt.Robot;
-import java.awt.Toolkit;
-import java.awt.image.BufferedImage;
+import com.sun.jna.Library;
+import com.sun.jna.Native;
+import com.sun.jna.Pointer;
+import com.sun.jna.Structure;
+import com.sun.jna.ptr.PointerByReference;
 
-/**
- * Захват рабочего стола (или заданного прямоугольника) через java.awt.Robot.
- *
- * Кадр делится пополам:
- *   левая половина  → левый глаз  (leftImg  texW×texH)
- *   правая половина → правый глаз (rightImg texW×texH)
- *
- * Если captureRect == null, захватывается весь экран (полноэкранный Chromium).
- * Если captureRect != null, захватывается только этот прямоугольник
- * (например, окно браузера в оконном режиме).
- *
- * Все буферы переиспользуются между кадрами.
- */
+import java.nio.ByteBuffer;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.locks.LockSupport;
+
 public class ScreenCapture {
-    private final int texW, texH;
+    private static final int SRCCOPY = 0x00CC0020;
+    private static final int DIB_RGB_COLORS = 0;
 
-    private Robot robot;
-    private BufferedImage screenImg;
-    private Graphics2D screenG;
+    public interface Gdi32 extends Library {
+        Gdi32 INSTANCE = Native.load("gdi32", Gdi32.class);
+        Pointer CreateCompatibleDC(Pointer hdc);
+        Pointer CreateDIBSection(Pointer hdc, BITMAPINFOHEADER bmi, int usage,
+                                 PointerByReference bits, Pointer hSection, int offset);
+        Pointer SelectObject(Pointer hdc, Pointer h);
+        int BitBlt(Pointer hdcDest, int xDest, int yDest, int wDest, int hDest,
+                   Pointer hdcSrc, int xSrc, int ySrc, int rop);
+        boolean DeleteObject(Pointer h);
+        boolean DeleteDC(Pointer hdc);
+    }
 
-    private BufferedImage leftImg, rightImg;
-    private Graphics2D leftG, rightG;
+    public interface User32 extends Library {
+        User32 INSTANCE = Native.load("user32", User32.class);
+        Pointer GetDC(Pointer hWnd);
+        int ReleaseDC(Pointer hWnd, Pointer hdc);
+        int GetSystemMetrics(int nIndex);
+        boolean SetProcessDPIAware();
+    }
 
-    /** Rect текущего захвата (последний реально использованный). */
-    private Rectangle lastCaptureRect = new Rectangle(0, 0, 0, 0);
+    public static class BITMAPINFOHEADER extends Structure {
+        public int biSize, biWidth, biHeight;
+        public short biPlanes, biBitCount;
+        public int biCompression, biSizeImage;
+        public int biXPelsPerMeter, biYPelsPerMeter;
+        public int biClrUsed, biClrImportant;
+        @Override protected List<String> getFieldOrder() {
+            return Arrays.asList("biSize", "biWidth", "biHeight", "biPlanes",
+                    "biBitCount", "biCompression", "biSizeImage",
+                    "biXPelsPerMeter", "biYPelsPerMeter", "biClrUsed", "biClrImportant");
+        }
+    }
 
-    /** Если null — берём весь экран. */
-    private Rectangle captureRect;
+    private final int screenW, screenH;
+    private final Pointer screenDC;
+    private final Pointer dibDC, dibBmp, dibBits;
+    private final ByteBuffer dibBuf;
 
+    private final Object lock = new Object();
+    private boolean hasNewFrame = false;
+    private volatile boolean running = false;
+    private Thread thread;
     private boolean available = false;
+    private long uploadsCount = 0;
 
-    public ScreenCapture(int texW, int texH) {
-        this.texW = texW;
-        this.texH = texH;
+    public ScreenCapture() {
+        int sw = 0, sh = 0;
+        Pointer dc = null, ddc = null, dbmp = null, dbits = null;
+        ByteBuffer buf = null;
 
         try {
-            robot = new Robot();
+            try { User32.INSTANCE.SetProcessDPIAware(); } catch (Throwable ignored) {}
 
-            Dimension sz = Toolkit.getDefaultToolkit().getScreenSize();
-            if (sz.width <= 0 || sz.height <= 0) {
-                throw new IllegalStateException("Bad screen size: " + sz);
+            sw = User32.INSTANCE.GetSystemMetrics(0);
+            sh = User32.INSTANCE.GetSystemMetrics(1);
+            if (sw <= 0 || sh <= 0) {
+                throw new IllegalStateException("Bad screen size: " + sw + "x" + sh);
             }
 
-            screenImg = new BufferedImage(sz.width, sz.height, BufferedImage.TYPE_INT_RGB);
-            screenG = screenImg.createGraphics();
+            dc = User32.INSTANCE.GetDC(null);
+            ddc = Gdi32.INSTANCE.CreateCompatibleDC(dc);
 
-            leftImg = new BufferedImage(texW, texH, BufferedImage.TYPE_INT_RGB);
-            leftG = leftImg.createGraphics();
-            leftG.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
-                    RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-            leftG.setRenderingHint(RenderingHints.KEY_RENDERING,
-                    RenderingHints.VALUE_RENDER_SPEED);
+            BITMAPINFOHEADER bmi = new BITMAPINFOHEADER();
+            bmi.biSize = 40;
+            bmi.biWidth = sw;
+            bmi.biHeight = sh;   // > 0 => bottom-up (совпадает с Oculus)
+            bmi.biPlanes = 1;
+            bmi.biBitCount = 32;
+            bmi.biCompression = 0;
 
-            rightImg = new BufferedImage(texW, texH, BufferedImage.TYPE_INT_RGB);
-            rightG = rightImg.createGraphics();
-            rightG.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
-                    RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-            rightG.setRenderingHint(RenderingHints.KEY_RENDERING,
-                    RenderingHints.VALUE_RENDER_SPEED);
+            PointerByReference pb = new PointerByReference();
+            dbmp = Gdi32.INSTANCE.CreateDIBSection(ddc, bmi, DIB_RGB_COLORS, pb, null, 0);
+            dbits = pb.getValue();
+            if (dbmp == null || dbits == null) {
+                throw new IllegalStateException("CreateDIBSection failed");
+            }
+            Gdi32.INSTANCE.SelectObject(ddc, dbmp);
 
-            lastCaptureRect = new Rectangle(0, 0, sz.width, sz.height);
+            buf = dbits.getByteBuffer(0, (long) sw * sh * 4);
+
             available = true;
-
-            System.out.println("ScreenCapture OK: screen=" + sz.width + "x" + sz.height
-                    + ", tex=" + texW + "x" + texH);
+            System.out.println("ScreenCapture (BitBlt) OK: screen=" + sw + "x" + sh);
         } catch (Throwable t) {
             System.err.println("ScreenCapture unavailable: " + t);
             available = false;
         }
+
+        this.screenW = sw;
+        this.screenH = sh;
+        this.screenDC = dc;
+        this.dibDC = ddc;
+        this.dibBmp = dbmp;
+        this.dibBits = dbits;
+        this.dibBuf = buf;
     }
 
-    /**
-     * Задать прямоугольник захвата (в координатах экрана).
-     * null — захватывать весь экран.
-     */
-    public void setCaptureRect(Rectangle r) {
-        this.captureRect = r;
+    public boolean isAvailable() { return available; }
+    public int getWidth()        { return screenW; }
+    public int getHeight()       { return screenH; }
+    public long getUploadsCount() { synchronized (lock) { return uploadsCount; } }
+
+    public void start() {
+        if (!available || running) return;
+        running = true;
+        thread = new Thread(this::captureLoop, "ScreenCapture");
+        thread.setDaemon(true);
+        thread.setPriority(Thread.MAX_PRIORITY);
+        thread.start();
     }
 
-    /**
-     * Захватить кадр, разбить пополам, отмасштабировать в texW×texH.
-     *
-     * @return true — буферы left/right обновлены и готовы к upload;
-     *         false — захват не удался (нужно использовать предыдущий кадр / чёрный).
-     */
-    public boolean capture() {
-        if (!available) return false;
-
-        try {
-            // Определяем, что захватываем: заданный rect или весь экран.
-            Rectangle src;
-            if (captureRect != null) {
-                Dimension sz = Toolkit.getDefaultToolkit().getScreenSize();
-                // Клампим rect в пределах экрана — на случай смены разрешения
-                int x = Math.max(0, Math.min(captureRect.x, sz.width - 1));
-                int y = Math.max(0, Math.min(captureRect.y, sz.height - 1));
-                int w = Math.min(captureRect.width,  sz.width  - x);
-                int h = Math.min(captureRect.height, sz.height - y);
-                if (w <= 0 || h <= 0) {
-                    // fallback: весь экран
-                    src = new Rectangle(0, 0, sz.width, sz.height);
-                } else {
-                    src = new Rectangle(x, y, w, h);
-                }
-            } else {
-                Dimension sz = Toolkit.getDefaultToolkit().getScreenSize();
-                src = new Rectangle(0, 0, sz.width, sz.height);
-            }
-
-            // Если размер источника изменился (смена разрешения / rect),
-            // пересоздаём внутренний буфер.
-            if (screenImg == null
-                    || screenImg.getWidth()  != src.width
-                    || screenImg.getHeight() != src.height) {
-                screenImg = new BufferedImage(src.width, src.height, BufferedImage.TYPE_INT_RGB);
-                if (screenG != null) screenG.dispose();
-                screenG = screenImg.createGraphics();
-            }
-            lastCaptureRect = new Rectangle(src);
-
-            // Захват. Robot.createScreenCapture каждый раз аллоцирует BufferedImage,
-            // это неизбежно; дальше работаем с переиспользуемым screenImg.
-            BufferedImage cap = robot.createScreenCapture(src);
-            screenG.drawImage(cap, 0, 0, null);
-
-            int fullW = src.width;
-            int fullH = src.height;
-            int halfW = fullW / 2;
-
-            // Левая половина → левый глаз.
-            // Правый глаз → правая половина.
-            // (dst) 0,0,texW,texH  (src) 0,0,halfW,fullH
-            leftG.drawImage(screenImg, 0, 0, texW, texH,
-                    0, 0, halfW, fullH, null);
-
-            // (dst) 0,0,texW,texH  (src) halfW,0,fullW,fullH
-            rightG.drawImage(screenImg, 0, 0, texW, texH,
-                    halfW, 0, fullW, fullH, null);
-
-            return true;
-        } catch (Throwable t) {
-            // Не падаем — просто сообщаем, что кадр не обновился.
-            return false;
+    public void stop() {
+        running = false;
+        if (thread != null) {
+            try { thread.join(1000); } catch (InterruptedException ignored) {}
         }
     }
 
-    /** Готовое изображение для левого глаза (texW×texH). */
-    public BufferedImage getLeft() { return leftImg; }
+    private void captureLoop() {
+        while (running) {
+            try {
+                synchronized (lock) {
+                    Gdi32.INSTANCE.BitBlt(dibDC, 0, 0, screenW, screenH,
+                            screenDC, 0, 0, SRCCOPY);
+                    hasNewFrame = true;
+                }
+            } catch (Throwable ignored) {}
+            LockSupport.parkNanos(500_000L); // 0.5 мс — даём шанс основному потоку
+        }
+    }
 
-    /** Готовое изображение для правого глаза (texW×texH). */
-    public BufferedImage getRight() { return rightImg; }
+    /**
+     * Если есть новый кадр — вызывает consumer под локом.
+     * consumer должен скопировать данные (glTexSubImage2D синхронен и читает сразу).
+     */
+    public boolean uploadIfNew(FrameConsumer consumer) {
+        if (!available) return false;
+        synchronized (lock) {
+            if (!hasNewFrame) return false;
+            consumer.accept(dibBuf, screenW, screenH);
+            hasNewFrame = false;
+            uploadsCount++;
+            return true;
+        }
+    }
 
-    public boolean isAvailable() { return available; }
-
-    /** Rect, который реально был захвачен в последнем успешном capture(). */
-    public Rectangle getLastCaptureRect() { return new Rectangle(lastCaptureRect); }
+    public interface FrameConsumer {
+        void accept(ByteBuffer buf, int w, int h);
+    }
 
     public void cleanup() {
+        stop();
         try {
-            if (screenG != null) screenG.dispose();
-            if (leftG != null)   leftG.dispose();
-            if (rightG != null)  rightG.dispose();
+            if (dibDC != null)   Gdi32.INSTANCE.DeleteDC(dibDC);
+            if (dibBmp != null)  Gdi32.INSTANCE.DeleteObject(dibBmp);
+            if (screenDC != null) User32.INSTANCE.ReleaseDC(null, screenDC);
         } catch (Throwable ignored) {}
     }
 }

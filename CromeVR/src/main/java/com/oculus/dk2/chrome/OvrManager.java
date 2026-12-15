@@ -5,11 +5,9 @@ import com.sun.jna.Pointer;
 import com.sun.jna.ptr.PointerByReference;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL12;
-import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.opengl.GL30;
 
-import java.awt.image.BufferedImage;
-import java.awt.image.DataBufferInt;
-import java.nio.IntBuffer;
+import java.nio.ByteBuffer;
 
 public class OvrManager {
     private static final int GL_RGBA8 = 0x8058;
@@ -30,16 +28,26 @@ public class OvrManager {
     public int mirrorTexId = 0;
     public int mirrorW = 960, mirrorH = 540;
 
+    // GPU-пайплайн: экран -> screenTex -> glBlitFramebuffer -> swap texture глаза
+    public int screenTexId = 0;
+    public int screenFbo = 0;
+    public int[] eyeFbo = new int[2];
+    public int screenW = 0, screenH = 0;
+
+    /**
+     * true  => источник кадров top-down (DXGI):
+     *          blit делает Y-флип на GPU.
+     * false => источник кадров bottom-up (BitBlt DIB):
+     *          blit без флипа.
+     */
+    public boolean screenTopDown = false;
+
     private Memory trackingMem, offsetsMem, eyePosesMem;
     public OvrTypes.ovrPosef[] eyePoses = new OvrTypes.ovrPosef[2];
     private OvrTypes.ovrFovPort fovL, fovR;
     private float ipdHalf = 0.032f;
     private double sensorSampleTime = 0.0;
     private Memory layerMem, viewScaleDescMem, layerPtrList;
-
-    // Буферы для загрузки плоского кадра
-    private IntBuffer pixelBuffer;
-    private int[] flipBuffer;
 
     public boolean init() {
         if (OvrApi.INSTANCE.ovr_Initialize(null) < 0) {
@@ -72,8 +80,6 @@ public class OvrManager {
         System.out.printf("HMD Type=%d, Resolution=%dx%d, Refresh=%.1fHz%n",
                 hmdDesc.Type, hmdDesc.Resolution.w, hmdDesc.Resolution.h, hmdDesc.DisplayRefreshRate);
 
-        // FOV порт: для DK2 ~100°×100° на глаз. Для плоского кадра эти числа
-        // определяют, как компоновщик «растянет» наш плоский квад.
         fovL = new OvrTypes.ovrFovPort();
         fovR = new OvrTypes.ovrFovPort();
         setFov(fovL, 1.3293f, 1.3293f, 1.0584f, 1.0584f);
@@ -163,18 +169,45 @@ public class OvrManager {
             mirrorTexture = mirrorRef.getValue();
             boolean[] afterMirror = probeTextures(MAX_TEX_ID);
             int[] idsM = diffNewTextures(beforeMirror, afterMirror, 1, "Mirror");
-            if (idsM.length > 0) {
-                mirrorTexId = idsM[0];
-            } else {
-                mirrorTexId = 0;
-            }
+            mirrorTexId = (idsM.length > 0) ? idsM[0] : 0;
         } else {
             mirrorTexId = 0;
         }
     }
 
-    public void updateTracking(long frameIndex) {
-        double ftiming = OvrApi.INSTANCE.ovr_GetPredictedDisplayTime(hmd, 0);
+    /**
+     * Создаёт GL-текстуру экрана (w x h) и FBO для неё + FBO для каждого глаза.
+     */
+    public void createScreenTexture(int w, int h) {
+        this.screenW = w;
+        this.screenH = h;
+
+        screenTexId = GL11.glGenTextures();
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, screenTexId);
+        GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, w, h, 0,
+                GL12.GL_BGRA, GL11.GL_UNSIGNED_BYTE, (ByteBuffer) null);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, 0x812F);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, 0x812F);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
+
+        screenFbo = GL30.glGenFramebuffers();
+        GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, screenFbo);
+        GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0,
+                GL11.GL_TEXTURE_2D, screenTexId, 0);
+        int st = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER);
+        GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, 0);
+        System.out.println("Screen texture created: " + w + "x" + h
+                + ", screenFbo=" + screenFbo
+                + ", status=0x" + Integer.toHexString(st));
+
+        eyeFbo[0] = GL30.glGenFramebuffers();
+        eyeFbo[1] = GL30.glGenFramebuffers();
+    }
+
+    public double updateTracking(long frameIndex) {
+        double ftiming = OvrApi.INSTANCE.ovr_GetPredictedDisplayTime(hmd, frameIndex);
         sensorSampleTime = OvrApi.INSTANCE.ovr_GetTimeInSeconds();
         trackingMem.clear();
         OvrApi.INSTANCE.ovr_GetTrackingState(trackingMem, hmd, ftiming, (byte) 1);
@@ -192,73 +225,90 @@ public class OvrManager {
         p0.read(); eyePoses[0] = p0;
         OvrTypes.ovrPosef p1 = new OvrTypes.ovrPosef(eyePosesMem.share(28));
         p1.read(); eyePoses[1] = p1;
+
+        return ftiming;
+    }
+
+    /** Заливка BGRA-буфера в screenTex. */
+    public void uploadScreenTexture(ByteBuffer bgra, int w, int h) {
+        if (screenTexId == 0) return;
+        if (w != screenW || h != screenH) {
+            System.err.println("uploadScreenTexture: " + w + "x" + h
+                    + " != " + screenW + "x" + screenH);
+            return;
+        }
+        bgra.position(0);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, screenTexId);
+        GL11.glTexSubImage2D(GL11.GL_TEXTURE_2D, 0, 0, 0, w, h,
+                GL12.GL_BGRA, GL11.GL_UNSIGNED_BYTE, bgra);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
     }
 
     /**
-     * Загружает плоский кадр в swap-текстуру глаза.
-     * Изображение должно быть ровно texWidth x texHeight.
-     * Кадр уже должен быть разбит на левый/правый глаз (или один и тот же для обоих).
+     * GPU-блит: левая половина screenTex -> левый глаз,
+     * правая половина -> правый глаз.
      *
-     * Шаги:
-     *   1) сдвигаем CurrentIndex на следующий буфер swap-сета (submitFrame потом прочтёт его);
-     *   2) флипаем изображение по вертикали (Robot даёт top-down; компоновщик с
-     *      ovrLayerFlag_TextureOriginAtBottomLeft ждёт bottom-left origin);
-     *   3) glTexSubImage2D в BGRA.
+     * Ориентация:
+     *   screenTopDown == false (BitBlt DIB bottom-up):
+     *     src row 0 = низ экрана -> dest row 0 = низ видимого (Oculus) -> без флипа
+     *   screenTopDown == true (DXGI top-down):
+     *     src row 0 = ВЕРХ экрана -> нужен Y-флип -> dest Y-координаты свапаем
+     *     (glBlitFramebuffer допускает перевёрнутые координаты)
      */
-    public void uploadEyeTexture(int eye, BufferedImage img) {
+    public void blitScreenToEyes() {
         if (setLeft == null || setRight == null) return;
-        if (img == null) return;
+        if (screenFbo == 0) return;
 
-        OvrTypes.ovrSwapTextureSet set = (eye == 0) ? setLeft : setRight;
-        set.read();
-        set.CurrentIndex = (set.CurrentIndex + 1) % set.TextureCount;
-        set.write();
+        setLeft.read();
+        setLeft.CurrentIndex = (setLeft.CurrentIndex + 1) % setLeft.TextureCount;
+        setLeft.write();
 
-        int[] ids = (eye == 0) ? swapTexIdsLeft : swapTexIdsRight;
-        int texId = (ids != null && set.CurrentIndex < ids.length) ? ids[set.CurrentIndex] : 0;
-        if (texId == 0) {
-            System.err.println("uploadEyeTexture: texId=0 for eye=" + eye + " index=" + set.CurrentIndex);
-            return;
-        }
+        setRight.read();
+        setRight.CurrentIndex = (setRight.CurrentIndex + 1) % setRight.TextureCount;
+        setRight.write();
 
-        int w = img.getWidth();
-        int h = img.getHeight();
-        if (w != texWidth || h != texHeight) {
-            System.err.println("uploadEyeTexture: image " + w + "x" + h
-                    + " != texture " + texWidth + "x" + texHeight);
-            return;
-        }
+        int leftTexId  = (swapTexIdsLeft  != null && setLeft.CurrentIndex  < swapTexIdsLeft.length)
+                ? swapTexIdsLeft[setLeft.CurrentIndex]   : 0;
+        int rightTexId = (swapTexIdsRight != null && setRight.CurrentIndex < swapTexIdsRight.length)
+                ? swapTexIdsRight[setRight.CurrentIndex] : 0;
+        if (leftTexId == 0 || rightTexId == 0) return;
 
-        int[] src = ((DataBufferInt) img.getRaster().getDataBuffer()).getData();
+        GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, eyeFbo[0]);
+        GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0,
+                GL11.GL_TEXTURE_2D, leftTexId, 0);
 
-        // Флип по вертикали (row 0 source = top -> после флипа row 0 = bottom image -> v=0 в GL -> bottom display).
-        if (flipBuffer == null || flipBuffer.length != w * h) {
-            flipBuffer = new int[w * h];
-        }
-        for (int y = 0; y < h; y++) {
-            int srcOff = y * w;
-            int dstOff = (h - 1 - y) * w;
-            System.arraycopy(src, srcOff, flipBuffer, dstOff, w);
-        }
+        GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, eyeFbo[1]);
+        GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0,
+                GL11.GL_TEXTURE_2D, rightTexId, 0);
 
-        if (pixelBuffer == null || pixelBuffer.capacity() != w * h) {
-            if (pixelBuffer != null) MemoryUtil.memFree(pixelBuffer);
-            pixelBuffer = MemoryUtil.memAllocInt(w * h);
-        }
-        pixelBuffer.clear();
-        pixelBuffer.put(flipBuffer).flip();
+        int halfW = screenW / 2;
 
-        GL11.glBindTexture(GL11.GL_TEXTURE_2D, texId);
-        GL11.glTexSubImage2D(GL11.GL_TEXTURE_2D, 0, 0, 0, w, h,
-                GL12.GL_BGRA, GL11.GL_UNSIGNED_BYTE, pixelBuffer);
-        GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
+        // Y-координаты в glBlitFramebuffer:
+        //   без флипа:   dstY0 = 0,         dstY1 = texHeight
+        //   с флипом:    dstY0 = texHeight, dstY1 = 0
+        int dstY0 = screenTopDown ? texHeight : 0;
+        int dstY1 = screenTopDown ? 0         : texHeight;
+
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, screenFbo);
+
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, eyeFbo[0]);
+        GL30.glBlitFramebuffer(0, 0, halfW, screenH,
+                0, dstY0, texWidth, dstY1,
+                GL11.GL_COLOR_BUFFER_BIT, GL11.GL_LINEAR);
+
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, eyeFbo[1]);
+        GL30.glBlitFramebuffer(halfW, 0, screenW, screenH,
+                0, dstY0, texWidth, dstY1,
+                GL11.GL_COLOR_BUFFER_BIT, GL11.GL_LINEAR);
+
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, 0);
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, 0);
     }
 
     public float[] getProjectionMatrix(int eye) {
         return GlUtils.getProjectionMatrix(eye == 0 ? fovL : fovR);
     }
 
-    /** Абсолютная VR-ориентация головы (кватернион IMU). */
     public float[] getHeadQuat() {
         if (eyePoses[0] == null) return new float[]{0, 0, 0, 1};
         return new float[]{
@@ -269,7 +319,6 @@ public class OvrManager {
         };
     }
 
-    /** Позиция головы (метры) — для передачи в JS. */
     public float[] getHeadPos() {
         if (eyePoses[0] == null) return new float[]{0, 0, 0};
         return new float[]{
@@ -312,16 +361,18 @@ public class OvrManager {
         }
         layerMem.setDouble(144, sensorSampleTime);
 
-        return OvrApi.INSTANCE.ovr_SubmitFrame(hmd, 0, viewScaleDescMem, layerPtrList, 1);
+        return OvrApi.INSTANCE.ovr_SubmitFrame(hmd, frameIndex, viewScaleDescMem, layerPtrList, 1);
     }
 
     public void destroy() {
+        if (eyeFbo[0] != 0) GL30.glDeleteFramebuffers(eyeFbo[0]);
+        if (eyeFbo[1] != 0) GL30.glDeleteFramebuffers(eyeFbo[1]);
+        if (screenFbo != 0) GL30.glDeleteFramebuffers(screenFbo);
+        if (screenTexId != 0) GL11.glDeleteTextures(screenTexId);
         if (mirrorTexture != null) OvrApi.INSTANCE.ovr_DestroyMirrorTexture(hmd, mirrorTexture);
         if (setLeft != null) OvrApi.INSTANCE.ovr_DestroySwapTextureSet(hmd, setLeft.getPointer());
         if (setRight != null) OvrApi.INSTANCE.ovr_DestroySwapTextureSet(hmd, setRight.getPointer());
         if (hmd != null) OvrApi.INSTANCE.ovr_Destroy(hmd);
         OvrApi.INSTANCE.ovr_Shutdown();
-        if (pixelBuffer != null) MemoryUtil.memFree(pixelBuffer);
-        flipBuffer = null;
     }
 }
