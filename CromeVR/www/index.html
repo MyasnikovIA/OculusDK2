@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <title>DK2 &lt;-&gt; Chromium Bridge</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <style>
+    html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:#000; }
+    #renderCanvas { width:100vw; height:100vh; display:block; outline:none; }
+    #hud {
+      position:fixed; top:8px; left:8px;
+      font:12px/1.45 ui-monospace, Menlo, Consolas, monospace;
+      color:#9fe8b0; background:rgba(0,0,0,.65);
+      padding:8px 12px; border-radius:4px;
+      white-space:pre; z-index:10; pointer-events:none;
+      text-shadow:0 0 2px black;
+    }
+    #hud .err  { color:#ff6b6b; }
+    #hud .warn { color:#ffb84d; }
+  </style>
+</head>
+<body>
+  <canvas id="renderCanvas"></canvas>
+  <div id="hud">loading...</div>
+
+  <script src="https://cdn.babylonjs.com/babylon.js"></script>
+  <script>
+  "use strict";
+
+  // =====================================================================
+  // CONFIG
+  // =====================================================================
+  const WS_URL              = "ws://localhost:8765";
+  const WS_RECONNECT_MS     = 1000;
+
+  const CAMERA_FOV_DEFAULT  = 1.85;   // радианы, ~106° per eye
+  const CAMERA_MIN_Z        = 0.01;
+  const CAMERA_MAX_Z        = 500;
+  const EYE_HEIGHT          = 1.6;    // метры
+  const IPD_DEFAULT         = 0.064;  // метры
+
+  // Конверсия Oculus (RH) -> Babylon (LH)
+  const FLIP_YAW   = -1;
+  const FLIP_PITCH = -1;
+  const FLIP_ROLL  = -1;
+  const FLIP_X     = +1;
+  const FLIP_Y     = +1;
+  const FLIP_Z     = -1;
+
+  // =====================================================================
+  // ENGINE & SCENE
+  // =====================================================================
+  const canvas = document.getElementById("renderCanvas");
+  const engine = new BABYLON.Engine(canvas, true, {
+    preserveDrawingBuffer: true,
+    stencil: true,
+    antialias: true,
+    adaptToDeviceRatio: true
+  });
+
+  const scene = new BABYLON.Scene(engine);
+  scene.clearColor = new BABYLON.Color3(0.05, 0.05, 0.08);
+  // Один общий clear на кадр — камеры не должны чистить друг друга
+  scene.autoClear = true;
+
+  // Окружение: земля + скайбокс
+  const env = scene.createDefaultEnvironment({
+    enableGroundShadow: true,
+    groundYBias: 0.01,
+    createSkybox: true,
+    skyboxSize: 1000,
+    groundSize: 200
+  });
+  env.setMainColor(BABYLON.Color3.FromHexString("#2c3e50"));
+
+  // Свет
+  const sun = new BABYLON.DirectionalLight("sun",
+      new BABYLON.Vector3(-0.5, -1, 0.5), scene);
+  sun.position  = new BABYLON.Vector3(20, 40, -30);
+  sun.intensity = 1.2;
+
+  const hemi = new BABYLON.HemisphericLight("hemi",
+      new BABYLON.Vector3(0, 1, 0), scene);
+  hemi.intensity   = 0.5;
+  hemi.groundColor = new BABYLON.Color3(0.1, 0.15, 0.1);
+
+  // Тени
+  const shadows = new BABYLON.ShadowGenerator(1024, sun);
+  shadows.useBlurExponentialShadowMap = true;
+  shadows.blurKernel = 32;
+
+  // Референсная сфера
+  const sphere = BABYLON.MeshBuilder.CreateIcoSphere("sphere", {
+    radius: 0.3, flat: true, subdivisions: 1
+  }, scene);
+  sphere.position = new BABYLON.Vector3(0, 3, 5);
+  const sphereMat = new BABYLON.StandardMaterial("sphereMat", scene);
+  sphereMat.diffuseColor  = new BABYLON.Color3(0.3, 0.7, 0.95);
+  sphereMat.specularColor = new BABYLON.Color3(1, 1, 1);
+  sphere.material = sphereMat;
+  shadows.addShadowCaster(sphere, true);
+
+  // Референсные кубы
+  const cubes = [];
+  const cubeColors = [
+    [1,0,0], [0,1,0], [0,0,1],
+    [1,1,0], [1,0,1], [0,1,1],
+    [1,0.5,0], [1,1,1], [0.5,0.5,0.5]
+  ];
+  const cubePositions = [
+    [  5, 0.5,   5], [ -5, 0.5,   5], [  0, 0.5,  10],
+    [ 10, 1.0,  15], [-10, 1.0,  15], [  0, 2.0,  20],
+    [  5, 0.5,  -5], [ -5, 0.5,  -5], [  0, 0.5, -10]
+  ];
+  cubePositions.forEach((p, i) => {
+    const c = BABYLON.MeshBuilder.CreateBox("cube" + i, { size: 1 }, scene);
+    c.position = new BABYLON.Vector3(p[0], p[1], p[2]);
+    const m = new BABYLON.StandardMaterial("cubeMat" + i, scene);
+    m.diffuseColor = new BABYLON.Color3(
+        cubeColors[i][0], cubeColors[i][1], cubeColors[i][2]);
+    c.material = m;
+    shadows.addShadowCaster(c, true);
+    cubes.push(c);
+  });
+
+  // =====================================================================
+  // STEREO RIG
+  // =====================================================================
+  const rig = new BABYLON.TransformNode("rig", scene);
+  rig.position = new BABYLON.Vector3(0, EYE_HEIGHT, 0);
+  rig.rotationQuaternion = BABYLON.Quaternion.Identity();
+
+  function makeEyeCamera(name, xOffset) {
+    // setTarget = false -> не смотрим автоматически в (0,0,0)
+    const cam = new BABYLON.FreeCamera(
+        name, new BABYLON.Vector3(xOffset, 0, 0), scene, false);
+    cam.parent = rig;
+    // ВАЖНО: у FreeCamera нет setDirection(); обнуляем локальный rotation.
+    // В Babylon при rotation=(0,0,0) камера смотрит вдоль локального +Z.
+    cam.rotation = new BABYLON.Vector3(0, 0, 0);
+    cam.fov   = CAMERA_FOV_DEFAULT;
+    cam.minZ  = CAMERA_MIN_Z;
+    cam.maxZ  = CAMERA_MAX_Z;
+    // КРИТИЧНО для мультивьюпорта: камеры не должны очищать кадр друг у друга
+    cam.autoClear = false;
+    return cam;
+  }
+
+  const camL = makeEyeCamera("camL", -IPD_DEFAULT / 2);
+  const camR = makeEyeCamera("camR", +IPD_DEFAULT / 2);
+
+  // Левая половина канваса — левый глаз, правая — правый
+  camL.viewport = new BABYLON.Viewport(0.0, 0.0, 0.5, 1.0);
+  camR.viewport = new BABYLON.Viewport(0.5, 0.0, 0.5, 1.0);
+
+  scene.activeCameras = [camL, camR];
+  scene.activeCamera  = camL;
+
+  // =====================================================================
+  // WEB SOCKET
+  // =====================================================================
+  let ws               = null;
+  let connected        = false;
+  let lastMessageAt    = 0;
+  let messagesReceived = 0;
+
+  const pose = {
+    yaw: 0, pitch: 0, roll: 0,
+    x: 0, y: 0, z: 0,
+    qx: 0, qy: 0, qz: 0, qw: 1,
+    ipd: IPD_DEFAULT,
+    fovUp: null, fovDown: null
+  };
+
+  const hud = document.getElementById("hud");
+  function updateHud() {
+    const ageMs = lastMessageAt ? (performance.now() - lastMessageAt) : -1;
+    let statusText;
+    if (connected) {
+      if (ageMs >= 0 && ageMs < 500)       statusText = "connected";
+      else if (ageMs >= 0 && ageMs < 3000) statusText = "connected (stale " + ageMs.toFixed(0) + "ms)";
+      else                                 statusText = "connected (no data)";
+    } else {
+      statusText = "disconnected";
+    }
+    hud.innerHTML =
+      '<span class="' + (connected ? '' : 'err') + '">WS: ' + statusText + '</span>\n' +
+      'msgs: ' + messagesReceived + '\n' +
+      'yaw:   ' + pose.yaw.toFixed(3) +
+      '   pitch: ' + pose.pitch.toFixed(3) +
+      '   roll: ' + pose.roll.toFixed(3) + '\n' +
+      'pos:   ' + pose.x.toFixed(3) + ', ' +
+                 pose.y.toFixed(3) + ', ' +
+                 pose.z.toFixed(3) + '\n' +
+      'ipd:   ' + pose.ipd.toFixed(3) + ' m\n' +
+      '<span class="warn">F11 = fullscreen (needed for stereo capture)</span>';
+  }
+
+  function connect() {
+    try {
+      ws = new WebSocket(WS_URL);
+    } catch (e) {
+      setTimeout(connect, WS_RECONNECT_MS);
+      return;
+    }
+    ws.onopen = () => {
+      connected = true;
+      console.log("[ws] connected", WS_URL);
+      updateHud();
+    };
+    ws.onmessage = (evt) => {
+      messagesReceived++;
+      try {
+        const m = JSON.parse(evt.data);
+        if (typeof m.yaw   === "number") pose.yaw   = m.yaw;
+        if (typeof m.pitch === "number") pose.pitch = m.pitch;
+        if (typeof m.roll  === "number") pose.roll  = m.roll;
+        if (typeof m.x     === "number") pose.x     = m.x;
+        if (typeof m.y     === "number") pose.y     = m.y;
+        if (typeof m.z     === "number") pose.z     = m.z;
+        if (typeof m.qx    === "number") pose.qx    = m.qx;
+        if (typeof m.qy    === "number") pose.qy    = m.qy;
+        if (typeof m.qz    === "number") pose.qz    = m.qz;
+        if (typeof m.qw    === "number") pose.qw    = m.qw;
+        if (typeof m.ipd === "number" && m.ipd > 0.02 && m.ipd < 0.15) {
+          pose.ipd = m.ipd;
+        }
+        if (m.fov && typeof m.fov.up === "number" && typeof m.fov.down === "number") {
+          pose.fovUp = m.fov.up;
+          pose.fovDown = m.fov.down;
+        }
+        lastMessageAt = performance.now();
+      } catch (e) {
+        console.error("[ws] parse error", e);
+      }
+    };
+    ws.onclose = () => {
+      connected = false;
+      console.warn("[ws] closed, reconnecting...");
+      updateHud();
+      setTimeout(connect, WS_RECONNECT_MS);
+    };
+    ws.onerror = () => {
+      console.warn("[ws] error");
+    };
+  }
+  connect();
+
+  // =====================================================================
+  // POSE APPLICATION
+  // =====================================================================
+  function applyPose() {
+    rig.rotationQuaternion = BABYLON.Quaternion.RotationYawPitchRoll(
+      pose.yaw   * FLIP_YAW,
+      pose.pitch * FLIP_PITCH,
+      pose.roll  * FLIP_ROLL
+    );
+
+    rig.position.set(
+      pose.x * FLIP_X,
+      EYE_HEIGHT + pose.y * FLIP_Y,
+      pose.z * FLIP_Z
+    );
+
+    camL.position.x = -pose.ipd / 2;
+    camR.position.x = +pose.ipd / 2;
+
+    if (pose.fovUp !== null && pose.fovDown !== null) {
+      const vFov = 2 * Math.atan((pose.fovUp + pose.fovDown) / 2);
+      if (vFov > 0.3 && vFov < 2.6) {
+        camL.fov = vFov;
+        camR.fov = vFov;
+      }
+    }
+  }
+
+  // =====================================================================
+  // RENDER LOOP
+  // =====================================================================
+  let frame = 0;
+  scene.onBeforeRenderObservable.add(() => {
+    applyPose();
+
+    const dt = engine.getDeltaTime();
+    sphere.rotation.y += 0.001 * dt;
+    sphere.rotation.x += 0.001 * dt;
+
+    if ((frame % 10) === 0) updateHud();
+    frame++;
+  });
+
+  engine.runRenderLoop(() => scene.render());
+  window.addEventListener("resize", () => engine.resize());
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "r" || e.key === "R") {
+      console.log("[recenter] current pose:", pose);
+    }
+  });
+
+  console.log("DK2 <-> Chromium bridge scene ready");
+  console.log("  camera FOV:", CAMERA_FOV_DEFAULT, "rad =",
+              (CAMERA_FOV_DEFAULT * 180 / Math.PI).toFixed(1), "deg");
+  console.log("  IPD:", IPD_DEFAULT, "m");
+  </script>
+</body>
+</html>
